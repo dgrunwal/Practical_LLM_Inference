@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Windows download markers (file.ext:Zone.Identifier)
+*Zone.Identifier
+
+# Model folders made by Lab 12.2 (hundreds of MB; GitHub refuses files over 100 MB)
+Qwen3-0.6B-*/
+*.safetensors
+
+# Run outputs
+my_output.txt
+benchmarks.json
+benchmarks.csv
