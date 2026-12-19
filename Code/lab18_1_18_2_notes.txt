@@ -1,0 +1,37 @@
+I'll run Labs 18.1 and 18.2 here on CPU. They're NumPy labs, so they don't need the GPU part of the runbook.
+
+
+Both labs ran cleanly on CPU here. Neither one actually uses the GPU runbook: Lab 18.1 simulates its traffic, and Lab 18.2 works from a built-in set of example benchmark numbers. The runbook's Chapter 18 step (./gpu_runbook.sh ch18_guidellm) is the part that needs a GPU and a running vLLM server, and this machine has neither.
+
+Lab 18.1 (load testing against SLOs)
+This simulates the GuideLLM traffic patterns against a server with 8 batch slots.
+
+Traffic pattern	Throughput	p99 time to first token	p99 per-token time
+One request at a time	1.15 req/s, 73 tok/s	20 ms	13.7 ms
+8 users at once	4.78 req/s, 306 tok/s	164 ms	26.5 ms
+Steady 6 req/s	4.73 req/s	16.7 s	26.7 ms
+Random arrivals, 6 req/s average	4.70 req/s	10.0 s	26.7 ms
+The server tops out at about 4.8 req/s. Above that, requests queue up and the time to first token jumps from milliseconds to seconds.
+
+Both the chatbot and RAG targets pass at 1–2 req/s and fail from 4 req/s up. At 4 req/s the p99 time to first token is already 975 ms.
+
+Per-token time stays near 27 ms even under overload, so the queue shows up only in the wait for the first token.
+
+Lab 18.2 (capacity plan)
+These results come from the example benchmark numbers in the script, not from a real measurement.
+
+Workload	Best setting within its targets	Replicas needed	Cost per 1M output tokens
+Workload	Best setting within its targets	Replicas needed	Cost per 1M output tokens
+Chatbot	32 users at once, 1,900 tok/s	7	$0.37
+RAG (long prompts)	64 users at once, 2,500 tok/s	6	$0.28
+Batch/offline	128 users at once, 2,700 tok/s	5	$0.26
+The replica counts include 30% spare capacity. Over a typical daily traffic curve, scaling replicas with demand costs $408/day, against $660/day for a fixed fleet of 11 (38% less).
+
+Running it on a real GPU
+Start vLLM and run ./gpu_runbook.sh ch18_guidellm. This writes benchmarks.json and benchmarks.csv.
+
+Copy the measured throughput and p95 latencies for each concurrency level into the example numbers at the top of lab18_2_capacity_plan.py.
+
+Replace the $2.50/GPU-hour price with your actual rate, and rerun the lab.
+
+At the moment that copy step is manual. I can add a line to Lab 18.2 that reads the GuideLLM output file directly, but I'd check that file's layout against the GuideLLM docs first.

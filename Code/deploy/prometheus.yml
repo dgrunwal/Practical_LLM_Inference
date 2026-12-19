@@ -1,0 +1,11 @@
+# Prometheus scrapes vLLM's /metrics every 5 s.
+# In Grafana add a Prometheus data source at http://prometheus:9090 and try these queries:
+#   vllm:num_requests_running      vllm:num_requests_waiting      vllm:kv_cache_usage_perc
+#   rate(vllm:prefix_cache_hits[1m]) / rate(vllm:prefix_cache_queries[1m])
+#   histogram_quantile(0.95, rate(vllm:time_to_first_token_seconds_bucket[5m]))
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: vllm
+    static_configs:
+      - targets: ["vllm:8000"]

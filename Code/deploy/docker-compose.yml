@@ -1,0 +1,26 @@
+# Chapter 19: vLLM + Prometheus + Grafana on one GPU host.
+#   MODEL=Qwen/Qwen3-0.6B docker compose up -d
+# Needs the NVIDIA Container Toolkit. Add an HF_TOKEN for gated models.
+services:
+  vllm:
+    image: vllm/vllm-openai:latest
+    command: ["--model", "${MODEL:-Qwen/Qwen3-0.6B}", "--max-model-len", "4096"]
+    ports: ["8000:8000"]
+    ipc: host
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ~/.cache/huggingface:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+  prometheus:
+    image: prom/prometheus:latest
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+  grafana:
+    image: grafana/grafana:latest
+    ports: ["3000:3000"]
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin

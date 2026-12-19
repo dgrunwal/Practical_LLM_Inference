@@ -1,0 +1,691 @@
+===== lab1_1_cost_and_latency.py
+Part 1. API price vs a rented GPU
+  API: 200,000 req/day x (1000 in + 300 out) = $66/day
+  Self-host: need 694 output tok/s on average -> 1 GPU(s) = $60/day
+  Cost per 1M output tokens if the GPU is busy all day: $0.28
+    at 100% average utilization: $0.28 per 1M output tokens
+    at  50% average utilization: $0.56 per 1M output tokens
+    at  20% average utilization: $1.39 per 1M output tokens
+  Lesson: a self-hosted GPU is only cheap when it stays busy.
+
+Part 2. The three latency numbers
+  TTFT 250 ms (prefill + queue), ITL 20 ms per token, 300 tokens
+  E2E = TTFT + ITL x (n - 1) = 6.23 s; reading speed needs ITL < ~200 ms
+  Per-user speed = 50 tok/s; prefill shapes TTFT, decode shapes ITL.
+
+===== lab2_1_tokenizers.py
+Part 1. Characters vs words
+  text: 'The model decodes one token at a time until it reaches a stop token.'
+  character tokens:  68   (tiny vocabulary, very long sequences)
+  word tokens     :  15   (short sequences, but every new word is unknown)
+  word vocabulary from the corpus: 90 words; unknown words in a new sentence: ['speculative', 'decoding', 'drafts', 'cheaply']
+
+Part 2. Train a byte-level BPE tokenizer (up to 300 merges)
+  first merges learned: [' t', 'he', ' the', 're', 'st', 'en', ' i', ' m', 'an', ' o']
+  last merges learned : [' GP', ' GPU', ' serve', 'many', ' more', ' lat', ' laten', ' latenc', ' latency', '\n\n']
+  merges learned: 266 (training stops early once every corpus word is a single token)
+  19 BPE tokens: ['The', ' model', ' de', 'c', 'o', 'de', 's', ' one', ' token', ' at', ' a', ' time', ' until', ' it', ' reaches', ' a', ' stop', ' token', '.']
+  round trip exact: True
+
+Part 3. Bigger vocabulary -> fewer tokens, but a bigger embedding table
+  merges  vocab   tokens  tokens/word
+       0    256       76         5.07
+      25    281       47         3.13
+      75    331       35         2.33
+     150    406       30         2.00
+     300    522       22         1.47
+  Real tokenizers use 32K-200K tokens. Each one needs an embedding row:
+    Qwen3-0.6B   151,936 x 1,024 =   155.6M params per table (tied: 1 table) = 25.9% of the model
+    Llama 3 70B  128,256 x 8,192 =  1050.7M params per table (untied: 2 tables) =  3.0% of the model
+  That large embedding share in small models is why Lab 12.1 (06) sees ~42%, not 75%, savings.
+
+Part 4. Some text costs more tokens than others (same tokenizer)
+  kind           chars  tokens  chars/token
+  English prose     62      16         3.88
+  Python code       56      47         1.19
+  Numbers           47      47         1.00
+  German            65      47         1.38
+  Japanese          23      69         0.33
+  The tokenizer learned English inference text, so other text falls back to
+  short pieces or raw bytes (each Japanese character is 3 UTF-8 bytes).
+
+Part 5. Tokens drive cost and context limits
+  100,000 requests x (1200 in + 300 out) tokens at $0.5/$1.5 per 1M = $105.00
+  A 32,768-token context holds roughly 24,576 English words (~0.75 words/token).
+  Code, numbers and non-English text use more tokens per word (Part 4), so the same
+  context holds less of them. Always count with the model's own tokenizer.
+
+Part 6. Optional: a production tokenizer
+  tiktoken not installed (pip install tiktoken) - skipped.
+  For Qwen3 itself: AutoTokenizer.from_pretrained('Qwen/Qwen3-0.6B') in transformers.
+
+===== lab2_2_tiny_transformer.py
+Part 1. One attention step for the 4th token ('fox') - single head, no masking needed
+  'the  ' score +0.02 -> weight 0.19
+  'quick' score +0.64 -> weight 0.36
+  'brown' score +0.38 -> weight 0.28
+  'fox  ' score -0.11 -> weight 0.17
+  weights sum to 1.00; output = weighted sum of V rows (16 numbers)
+
+Part 2. Causal attention for the whole prompt at once (tiny_llama, layer 0, head 0)
+  rows = query token, columns = key token; zeros above the diagonal are the mask
+               the  quick  brown    fox
+      the     1.00   0.00   0.00   0.00
+    quick     0.50   0.50   0.00   0.00
+    brown     0.17   0.40   0.42   0.00
+      fox     0.08   0.47   0.37   0.07
+  logits shape (4, 12): one score per vocabulary word for EVERY position;
+  generation only needs the last row. Top word after 'fox': 'the'
+
+Part 3. The seven linear layers in one Llama-style block
+  attention Q  wq      (32, 32)   1,024 weights
+  attention K  wk      (32, 16)     512 weights
+  attention V  wv      (32, 16)     512 weights
+  attention O  wo      (32, 32)   1,024 weights
+  FFN gate     w_gate  (32, 64)   2,048 weights
+  FFN up       w_up    (32, 64)   2,048 weights
+  FFN down     w_down  (64, 32)   2,048 weights
+  block total 9,216 weights (+ 64 RMSNorm weights). K and V are narrower: 2 KV heads vs 4 query heads (GQA).
+  GPT-2-style blocks (Raschka ch. 4) have one fused QKV and a 2-layer GELU FFN instead.
+
+Part 4. The same formula gives the real model sizes (configs from Hugging Face)
+  Qwen3-0.6B   blocks   0.44B + embeddings  0.16B =   0.60B  (74% in the blocks)
+  Llama 3 70B  blocks  68.45B + embeddings  2.10B =  70.55B  (97% in the blocks)
+  Qwen3-0.6B's model card lists 0.44B non-embedding params; the blocks above match.
+  (Qwen3 also has small per-head Q/K norms, ignored here.)
+
+Part 5. RoPE: attention scores depend on relative position only
+  query at    5, key at    2 (distance 3): score +0.4320
+  query at  105, key at  102 (distance 3): score +0.4320
+  query at 1005, key at 1002 (distance 3): score +0.4320
+  query at    5, key at    4 (distance 1): score -0.7412
+  Same distance -> same score, wherever the pair sits. That is why RoPE models
+  can cache K once (already rotated) and never recompute it - see Lab 3.1.
+
+Part 6. The autoregressive loop and stop conditions
+  prompt: the quick brown
+  ignoring <eos>    : the <eos> fox the <eos> dog <eos> fox the <eos> fox the
+                      stopped by max_new_tokens after 12 new tokens
+  stopping at <eos> : the <eos>
+                      stopped by stop token '<eos>' after 2 new tokens
+  Servers use both: a stop token (or stop strings) and a max_tokens limit.
+  Every new token needs a full forward pass over all layers: that is the decode loop
+  whose cost the rest of the book attacks.
+
+===== lab2_3_sampling.py
+Part 1. Logits -> probabilities -> greedy choice
+  softmax                kept 12: fox 0.62  dog 0.15  cat 0.10  runs 0.03  the 0.02
+  greedy (argmax) always picks 'fox'; probabilities sum to 1.00
+
+Part 2. Temperature: divide the logits by T before softmax
+  T=0.2  (0.01 bits)     kept 12: fox 1.00  dog 0.00  cat 0.00  runs 0.00  the 0.00
+  T=0.7  (1.11 bits)     kept 12: fox 0.80  dog 0.11  cat 0.06  runs 0.01  the 0.01
+  T=1.0  (1.89 bits)     kept 12: fox 0.62  dog 0.15  cat 0.10  runs 0.03  the 0.02
+  T=1.5  (2.69 bits)     kept 12: fox 0.42  dog 0.17  cat 0.13  runs 0.06  the 0.04
+  Low T sharpens toward greedy; high T flattens toward random. T=0 means greedy.
+
+Part 3. Top-k and top-p (nucleus) cut off the long tail
+  top-k  k=3             kept  3: fox 0.71  dog 0.17  cat 0.12
+  top-p  p=0.9           kept  4: fox 0.68  dog 0.17  cat 0.11  runs 0.03
+  top-p  p=0.9, T=1.5    kept  8: fox 0.46  dog 0.18  cat 0.14  runs 0.06  the 0.04
+  Top-k keeps a fixed number of words; top-p keeps however many it takes to reach p,
+  so it adapts: few words when the model is sure, many when it is not.
+  A common order: penalties -> temperature -> top-k/top-p -> sample.
+
+Part 4. Sampling is random but reproducible with a seed
+  T=0.7 + top-p 0.9 keeps 2 words; 10,000 draws:
+  'fox ' expected 0.881  observed 0.884
+  'dog ' expected 0.119  observed 0.116
+  seed 7 twice -> same draws: True  (fox dog fox fox fox fox fox fox)
+  On a real server, batching and GPU kernels can still change results slightly;
+  a seed makes sampling repeatable, not bit-exact across setups.
+
+Part 5. Repetition penalty
+  no penalty             kept 12: the 0.45  dog 0.27  fox 0.06  cat 0.05  lazy 0.04
+  repetition_penalty=1.3 kept 12: dog 0.36  the 0.29  cat 0.07  fox 0.06  a 0.04
+  'the' was already used twice, so the penalty lets 'dog' win.
+
+Part 6. Logprobs: what the server reports and what they tell you
+  token 'fox  ' logprob  -0.47 (p=0.62)   top-3: fox -0.47, dog -1.87, cat -2.27
+  token 'jumps' logprob  -0.57 (p=0.57)   top-3: jumps -0.57, runs -1.77, over -2.27
+  token 'over ' logprob  -1.46 (p=0.23)   top-3: over -1.46, a -1.86, runs -2.06
+  sequence logprob -2.50; perplexity = exp(-mean logprob) = 2.30
+  Even the chosen token can have a low probability ('over', p=0.23): a sign the model was unsure.
+  Perplexity over a held-out text is the quality metric used in Lab 13.1 (07).
+
+===== lab3_1_prefill_decode_kv_cache.py
+Part 1. Prefill: the whole prompt in ONE forward pass
+  prompt: 'the quick brown fox jumps over' (6 tokens)
+  one pass vs 6 sequential passes: max logit difference 1.6e-15
+  Same math, but one pass turns 6 matrix-vector products into one matrix-matrix
+  product per weight: the GPU reads each weight once for all prompt tokens.
+  That is why prefill is compute-heavy and fast per token, and it sets TTFT.
+
+Part 2. Decode with and without a KV cache (greedy, 40 new tokens)
+  same tokens: True; max logit difference 1.3e-15
+  output: <eos> fox the <eos> fox the <eos> fox the <eos> ...
+  FLOPs  no cache: 42,526,720   with cache: 1,958,400   (21.7x less work)
+
+  Cost of each decode step as the sequence grows (FLOPs):
+   position   no cache   with cache
+          8    310,272       39,680
+         16    636,928       41,728
+         32  1,339,392       45,824
+         64  2,940,928       54,016
+        128  6,930,432       70,400
+        256 18,055,168      103,168
+        512 52,887,552      168,704
+  Without a cache every step redoes the whole sequence (total work grows ~n^2).
+  With a cache a step costs the same projections plus one attention dot product
+  per cached token, so it grows only slowly.
+
+  Wall clock for 200 tokens (your numbers will differ): no cache 0.55 s, with cache 0.04 s
+
+Part 3. What is inside the cache
+  per layer: K and V, each shaped (kv_heads, tokens, head_dim) = (2, 6, 8)
+  numbers per token = 2 x layers x kv_heads x head_dim = 2 x 2 x 2 x 8 = 64  (128 bytes in BF16)
+  with one KV head per query head (MHA) it would be 128: GQA halves the cache here
+  K is stored AFTER RoPE, so a cached key never needs updating (Lab 2.2, Part 5).
+   tokens   cache numbers   BF16 bytes
+        6             384          768
+       16           1,024        2,048
+       64           4,096        8,192
+      256          16,384       32,768
+  The cache grows by the same amount for every token: memory is linear in context.
+
+Part 4. Prefill vs decode on a real model (Llama 3 8B, BF16, one A100)
+  A100 ridge point = 312 TFLOP/s / 1.5 TB/s = 208 FLOPs per byte
+  phase              FLOPs      bytes read   FLOPs/byte   math ms  memory ms  -> bound
+  prefill 1,000 tok  1.60e+13      16.1 GB       991.9      51.3       10.8  -> compute
+  prefill 8,000 tok  1.28e+14      17.0 GB      7508.0     410.3       11.4  -> compute
+  decode 1 tok @1K   1.60e+10      16.1 GB         1.0       0.1       10.8  -> memory
+  decode 1 tok @8K   1.60e+10      17.0 GB         0.9       0.1       11.4  -> memory
+  Prefill does about one FLOP per byte per prompt token (~1,000 for 1,000 tokens):
+  far above the ridge, so it is compute-bound and sets TTFT.
+  Decode does ~1 FLOP per byte at batch 1: far below the ridge, so it is
+  memory-bound and sets ITL (~11 ms per token here).
+  (Attention FLOPs and real-world efficiency are ignored; these are lower bounds.)
+  Chapter 4 turns this into the roofline; Chapter 7 shows how batching fixes decode.
+
+===== lab3_2_memory_calculator.py
+Part 1. Weights: parameters x bytes per parameter
+  Llama 3 70B    BF16  141.2 GB   FP8   70.6 GB   INT4   35.3 GB
+  Llama 4 Scout  BF16  218.0 GB   FP8  109.0 GB   INT4   54.5 GB
+  Qwen3-0.6B     BF16    1.2 GB   FP8    0.6 GB   INT4    0.3 GB
+  70.6B is the exact Llama 3 70B count from Lab 2.2; the course rounds to 70B = 140 GB.
+  (Real INT4 checkpoints are a bit larger: scales, and layers kept in BF16 - see Lab 12.1.)
+
+Part 2. KV cache per token depends on the attention design
+  Llama 3 70B shape (80 layers, 64 query heads, head_dim 128), BF16:
+    MHA (64 KV heads)              2560 KiB/token   32K tokens =  83.89 GB
+    GQA (8 KV heads) <- actual      320 KiB/token   32K tokens =  10.49 GB
+    MQA (1 KV head)                  40 KiB/token   32K tokens =   1.31 GB
+  DeepSeek-V3 (61 layers, 128 heads), BF16:
+    MHA-equivalent K and V         4880 KiB/token
+    MLA latent (512 + 64)          68.6 KiB/token   (71x smaller)
+  Sliding-window attention caps the cache: if every layer used a 4,096-token window,
+    a 128K request would store 1.34 GB instead of 42.95 GB.
+    (Models such as Gemma and gpt-oss mix window layers with full-attention layers.)
+
+Part 3. The real KV budget: Llama 3 70B BF16 on 4 x 80 GB
+  naive : 4 x 80 GB - 141.2 GB weights = 178.8 GB
+  vLLM  : 4 x (80 x 0.9 - 3 GB overhead) - 141.2 GB = 134.8 GB  (overhead is an assumption;
+          vLLM logs the real KV cache size and 'maximum concurrency' at startup)
+  32K-token users: naive 17, realistic 12
+  With FP8 KV cache (--kv-cache-dtype fp8): 25 users
+
+Part 4. Concurrent users at full context (paged KV, no wasted blocks)
+  setup                           KV GB      2K     8K    32K   128K
+  Llama 3 70B  BF16, 4x80 GB      134.8     205     51     12      3
+  Llama 3 70B  BF16, FP8 KV       134.8     411    102     25      6
+  Llama 3 8B   BF16, 1x80 GB       53.0     202     50     12      3
+  Llama 4 Scout INT4, 1x80 GB      14.5      36      9      2      0
+  Qwen3-0.6B   BF16, 1x24 GB*      19.4      84     21      5      -
+  * consumer GPU with 1 GB overhead. '-' = beyond the model's native context (32K).
+  Scout INT4 fits on one GPU but leaves little room for KV: memory for weights and
+  memory for users compete. (Scout's chunked-attention layers can cut this further
+  in engines that exploit them; the plain formula is used here.)
+
+Part 5. Mixture of experts: memory follows total params, compute follows active params
+                         weights BF16  FLOPs/token
+  Llama 3 70B (dense)          141 GB       141 G
+  Llama 4 Scout (MoE)          218 GB        34 G   (17B active of 109B, 16 routed experts, 1 per token)
+  At batch 1 decode only the active experts are read, so Scout moves ~17B params
+  per token. In a batch, different tokens pick different experts:
+   batch   expected routed experts touched (of 16)
+       1     1.0
+       4     3.6
+      16    10.3
+      64    15.7
+  (assuming uniform routing). By batch 64 almost every expert is read each step:
+  MoE saves compute, not memory - all 109B must stay resident.
+
+Part 6. Turn it around: longest context per user for a target concurrency
+     1 users on 4x80 GB -> up to   131,072 tokens each  (capped at the model's 128K context)
+     8 users on 4x80 GB -> up to    51,422 tokens each
+    32 users on 4x80 GB -> up to    12,856 tokens each
+   128 users on 4x80 GB -> up to     3,214 tokens each
+  This is the --max-model-len vs --max-num-seqs trade-off you set in Chapter 9.
+
+===== lab4_1_memory_hierarchy.py
+Part 1. Three tiers: closer = faster but smaller
+  SRAM (on-chip)     size     20 MB   bandwidth 19.000 TB/s
+  HBM (GPU memory)   size     40 GB   bandwidth  1.500 TB/s
+  Host DRAM -> GPU   size  host RAM   bandwidth  0.012 TB/s
+
+Part 2. Time to move 16 GB of weights (8B model, BF16) once
+  over HBM (GPU memory)  :      10.7 ms
+  over Host DRAM -> GPU  :    1333.3 ms
+  Loading from the host happens ONCE at startup; HBM->SRAM happens EVERY token.
+
+Part 3. Decode one token: memory time vs math time (A100, BF16 peak 312 TFLOPS)
+  batch   1: move weights  10.67 ms, math   0.05 ms -> memory-bound; ~     94 tokens/s
+  batch   8: move weights  10.67 ms, math   0.41 ms -> memory-bound; ~    750 tokens/s
+  batch  64: move weights  10.67 ms, math   3.28 ms -> memory-bound; ~   6000 tokens/s
+  batch 256: move weights  10.67 ms, math  13.13 ms -> compute-bound; ~  19500 tokens/s
+  Batching reuses each weight read for many users: same memory cost, more work.
+
+Part 4. Halving the bytes (quantization) halves the memory time
+  BF16      weights  16.0 GB -> 10.67 ms per decode step at batch 1
+  INT8/FP8  weights   8.0 GB ->  5.33 ms per decode step at batch 1
+  INT4      weights   4.0 GB ->  2.67 ms per decode step at batch 1
+
+===== lab4_2_roofline.py
+Part 1. Ridge points (FLOPs per byte needed to become compute bound)
+  T4            65 TFLOP/s   0.32 TB/s  ridge =    203 FLOP/byte
+  L4           121 TFLOP/s    0.3 TB/s  ridge =    403 FLOP/byte
+  RTX 4090     165 TFLOP/s   1.01 TB/s  ridge =    163 FLOP/byte
+  A100-40GB    312 TFLOP/s    1.5 TB/s  ridge =    208 FLOP/byte
+  A100-80GB    312 TFLOP/s    2.0 TB/s  ridge =    156 FLOP/byte
+  H100 SXM     989 TFLOP/s   3.35 TB/s  ridge =    295 FLOP/byte
+  B200        2250 TFLOP/s    8.0 TB/s  ridge =    281 FLOP/byte
+
+Part 2. Prefill vs decode for an 8B model in BF16 (2 bytes per weight)
+  GPU: H100 SXM, ridge 295 FLOP/byte
+  case                          tokens      AI   time ms  bound
+  decode, batch 1                    1       1      4.78  memory
+  decode, batch 32                  32      32      4.78  memory
+  decode, batch 256                256     256      4.78  memory
+  prefill, 512-token prompt        512     512      8.28  compute
+  prefill, 4096-token prompt      4096    4096     66.26  compute
+  AI = tokens per pass, so decode needs a batch near the ridge to use the compute.
+
+Part 3. MFU and MBU from a measured speed
+  120 tok/s at batch 1: MBU = 57%, MFU = 0.19%
+  Upper bound at batch 1 = bandwidth / model bytes = 209 tok/s
+  Prefill at 40,000 tok/s: MFU = 65%
+  Lesson: report MBU for decode and MFU for prefill.
+
+===== lab5_1_benchmark_harness.py
+Target: FakeServer (8 slots, step = 4 ms + 0.5 ms per running request)
+
+Part 1. Warm-up (first requests include one-time costs)
+  done
+
+Part 2. Sweep concurrency
+
+  concurrency 1: 24 requests in 2.89 s, 199 output tok/s
+    metric               mean      p50      p95      p99
+    TTFT (ms)             5.5      5.5      5.7      5.7
+    ITL (ms)              5.0      5.0      5.0      5.0
+    E2E (ms)            120.2    120.4    121.3    121.4
+
+  concurrency 4: 24 requests in 1.02 s, 564 output tok/s
+    metric               mean      p50      p95      p99
+    TTFT (ms)             7.0      7.1      7.4      7.5
+    ITL (ms)              6.7      6.6      7.1      9.7
+    E2E (ms)            162.2    159.2    170.1    230.1
+
+  concurrency 8: 24 requests in 0.62 s, 927 output tok/s
+    metric               mean      p50      p95      p99
+    TTFT (ms)             8.5      8.8      9.4      9.5
+    ITL (ms)              8.5      8.5      8.7      8.7
+    E2E (ms)            204.8    204.7    208.8    209.0
+
+  concurrency 16: 24 requests in 0.62 s, 927 output tok/s
+    metric               mean      p50      p95      p99
+    TTFT (ms)           143.1      9.1    415.7    419.2
+    ITL (ms)              8.4      8.4      8.7      8.7
+    E2E (ms)            337.4    205.8    611.0    611.6
+
+Part 3. The trade-off
+   conc     tok/s   p95 TTFT ms
+      1       199             6
+      4       564             7
+      8       927             9
+     16       927           415
+  Throughput rises with concurrency until the slots fill; after that, requests queue
+  and TTFT grows. Always report latency percentiles next to throughput.
+
+===== lab7_1_continuous_batching.py
+Static batching: 14 steps, slot utilization 79%, mean finish step 11.0
+  T1   R1  R2  R3  R4
+  T2   R1  R2  R3  R4
+  T3   R1  R2  R3  R4
+  T4   R1  R2  R3  R4
+  T5   R1  R2  R3  R4
+  T6   R1  R2   .  R4
+  T7    .  R2   .  R4
+  T8    .  R2   .   .
+  T9   R5  R6  R7  R8
+  T10  R5  R6  R7  R8
+  T11  R5  R6  R7  R8
+  T12  R5  R6   .  R8
+  T13   .  R6   .  R8
+  T14   .  R6   .   .
+
+Continuous batching: 13 steps, slot utilization 85%, mean finish step 8.8
+  T1   R1  R2  R3  R4
+  T2   R1  R2  R3  R4
+  T3   R1  R2  R3  R4
+  T4   R1  R2  R3  R4
+  T5   R1  R2  R3  R4
+  T6   R1  R2  R4  R5
+  T7   R2  R4  R5  R6
+  T8   R2  R5  R6  R7
+  T9   R5  R6  R7  R8
+  T10  R6  R7  R8   .
+  T11  R6  R8   .   .
+  T12  R6  R8   .   .
+  T13  R8   .   .   .
+
+200 requests, mixed short answers and long essays, 16 slots:
+  Static      5200 steps  utilization  25%  mean finish step  2704.0
+  Continuous  1410 steps  utilization  91%  mean finish step   530.6
+
+Chunked prefill: a 2,000-token prompt arrives while 8 requests are decoding
+  no chunking  prefill steps 1  worst decode ITL  45.2 ms  new request TTFT  45.2 ms
+  chunk 512    prefill steps 4  worst decode ITL  15.4 ms  new request TTFT  60.6 ms
+  chunk 256    prefill steps 8  worst decode ITL  10.3 ms  new request TTFT  81.3 ms
+  Chunking caps the stall that running users feel, at a small TTFT cost for the newcomer.
+
+===== lab8_1_paged_attention.py
+Part 1. Filling blocks one token at a time
+  + Artificial    block table [3]  filled [1]
+  + Intelligence  block table [3]  filled [2]
+  + is            block table [3]  filled [3]
+  + the           block table [3]  filled [4]
+  + future        block table [3, 6]  filled [4, 1]
+  + of            block table [3, 6]  filled [4, 2]
+  + technology    block table [3, 6]  filled [4, 3]
+
+Part 2. Paged result equals contiguous result: True
+
+Part 3. Memory waste with 1,000 requests, max length 2,048
+  tokens actually stored        472,609
+  naive slots reserved        2,048,000  -> 23.1% used
+  paged slots (block 16)        480,256  -> 98.4% used (waste only in each last block)
+  vLLM paper: existing systems used only 20.4%-38.2% of KV memory for real tokens.
+
+===== lab8_2_prefix_caching.py
+Part 1. Shared system prompt, 5 different questions (500 tokens each)
+  no prefix cache  : tokens computed per request [500, 500, 500, 500, 500], total 2500
+  with prefix cache: tokens computed per request [500, 20, 20, 20, 20], total 580
+  hit rate 77%
+
+Part 2. Multi-turn chat: round 2 repeats round 1 plus a new question
+  round 1 computes 560 tokens
+  round 2 is 590 tokens but computes only 30
+
+Part 3. Prefill work vs hit rate (ideal: only misses cost compute)
+  hit rate   0% -> prefill work x1.00 -> up to  1.0x prefill throughput
+  hit rate  25% -> prefill work x0.75 -> up to  1.3x prefill throughput
+  hit rate  50% -> prefill work x0.50 -> up to  2.0x prefill throughput
+  hit rate  75% -> prefill work x0.25 -> up to  4.0x prefill throughput
+  hit rate  90% -> prefill work x0.10 -> up to 10.0x prefill throughput
+  The course chart showed ~4x throughput at a 75% hit rate.
+
+Part 4. A full cache must evict: least recently used (LRU) blocks go first
+  cache of  40 blocks -> hit rate   0%
+  cache of  80 blocks -> hit rate  80%
+  cache of 120 blocks -> hit rate  94%
+  cache of 200 blocks -> hit rate  98%
+  Hit rate depends on cache size vs the working set of popular prefixes.
+
+===== lab10_1_quantization_basics.py
+Part 1. Pi with fewer digits = the idea of quantization
+  3.14159
+  3.14
+  3.0
+
+Part 2. Relative weight error by format and scale granularity
+  INT8 per-tensor          error 12.27%
+  INT8 per-channel (row)   error  1.48%
+  FP8 E4M3 per-tensor      error  2.56%
+  INT4 per-tensor          error 87.53%
+  INT4 per-channel (row)   error 26.80%
+  INT4 per-group of 128    error 16.46%
+  Finer scales (per-channel, per-group) protect small values from big neighbours.
+
+Part 3. Bytes per weight (group-128 INT4 stores one FP16 scale per 128 weights)
+  BF16                 2.0000 bytes -> 1.00x smaller than BF16
+  INT8/FP8             1.0000 bytes -> 2.00x smaller than BF16
+  INT4 + group scales  0.5156 bytes -> 3.88x smaller than BF16
+
+Part 4. W8A16 vs W8A8 on one linear layer y = x @ W.T
+  W8A16 output error 1.283%  (win: half the bytes to move)
+  W8A8  output error 1.460%  (win: bytes AND faster 8-bit tensor-core math)
+  integer accumulator dtype: int32
+
+Part 5. Micro-scaled 4-bit floats (MXFP4 and NVFP4)
+  INT4 per-group 128       error 16.46%
+  MXFP4 (block 32, 2^k)    error 12.94%
+  NVFP4 (block 16, FP8)    error  9.31%
+  Smaller blocks and finer scales cut error; Blackwell GPUs run these formats natively.
+
+===== lab11_1_awq_gptq_smoothquant.py
+Part 1. Round-to-nearest INT4 (no calibration data)
+  output error 10.867%
+
+Part 2. AWQ idea: scale up weights that meet big activations, then quantize
+  best alpha 0.2 -> output error 7.380%
+
+Part 3. GPTQ idea: quantize column by column, push the error onto later columns
+  GPTQ, natural column order  output error 4.635%
+  GPTQ, act_order (loud first) output error 3.465%
+
+Part 4. SmoothQuant idea (for W8A8): activations have outliers, weights do not
+  W8A8 plain     error 1.978%
+  W8A8 smoothed  error 0.769%  (X/s and W*s give the same product)
+
+Part 5. 2:4 sparsity: keep the 2 largest of every 4 weights
+  zeros: 50%  output error 33.2%  (real use needs SparseGPT + fine-tuning to recover accuracy)
+
+===== lab12_1_model_size_reduction.py
+Linear (q,k,v,o,gate,up,down):   440.4 M params
+Embedding:                       155.6 M params
+Norms:                            0.07 M params
+
+lm_head shares the embedding (tied)
+  BF16 size   1.19 GB    W4A16 size  0.54 GB    reduction 54.7%
+
+lm_head stored as its own BF16 tensor
+  BF16 size   1.50 GB    W4A16 size  0.85 GB    reduction 43.4%
+
+The second case is close to the 42% the course measured.
+Linear share of all weights decides the saving:
+  linear share  55% -> max saving 40.7%
+  linear share  75% -> max saving 55.5%
+  linear share  90% -> max saving 66.6%
+  linear share  97% -> max saving 71.8%
+A 70B model is ~97% linear weights, so it gets close to 4x smaller.
+
+===== lab13_1_perplexity.py
+Scored 167 held-out tokens
+  base (full precision)  perplexity  2.167
+  INT8 weights            perplexity  2.170  ( +0.1%)
+  INT4 weights            perplexity  2.209  ( +1.9%)
+  INT3 weights            perplexity  2.217  ( +2.3%)
+
+Course result (Qwen3-0.6B, wikitext-2):
+  base 32.79, W4A16 35.48 -> (35.48 - 32.79) / 32.79 = 8.2% higher perplexity
+
+===== lab13_2_eval_and_decide.py
+Part 1. Recovery = quantized score / base score
+  MMLU (5-shot)              42.82 ->  39.80  recovery  92.9%
+  ARC Challenge (25-shot)    32.85 ->  30.72  recovery  93.5%
+  GSM-8K (5-shot)             1.82 ->   2.20  recovery 120.9%  <- base score too low to judge
+  Hellaswag (10-shot)        43.04 ->  41.02  recovery  95.3%
+  Winogrande (5-shot)        54.54 ->  54.62  recovery 100.1%
+  TruthfulQA (0-shot)        51.61 ->  48.77  recovery  94.5%
+  OpenLLM v1 average         37.78 ->  36.19  recovery  95.8%  (4.2% loss)
+
+Part 2. Why the course's 20-example Hellaswag run is noisy
+  n=    20: accuracy 0.30 +/- 0.102 (95% range 0.10 to 0.50)
+  n=   100: accuracy 0.30 +/- 0.046 (95% range 0.21 to 0.39)
+  n=  1000: accuracy 0.30 +/- 0.014 (95% range 0.27 to 0.33)
+  n= 10042: accuracy 0.30 +/- 0.005 (95% range 0.29 to 0.31)
+
+Part 3. Logprobs -> confidence (course example: 'Paris' at 92.5%)
+  'Paris': logprob -0.078 -> probability  92.5%
+  ' Paris': logprob -2.900 -> probability   5.5%
+  'Lyon': logprob -5.200 -> probability   0.6%
+
+Part 4. Reading vLLM's Prometheus /metrics text (sample, offline)
+  vllm:num_requests_running            5
+  vllm:num_requests_waiting            0
+  vllm:kv_cache_usage_perc             0.031
+  vllm:prefix_cache_queries_total      550
+  vllm:prefix_cache_hits_total         320
+  prefix cache hit rate = hits / queries = 58%
+
+Part 5. A simple deploy gate: needs BOTH speed and quality
+  W4A16, fast          recovery 95.8%, p99 TTFT 150 ms (SLO 200) -> DEPLOY
+  aggressive, faster   recovery 85.0%, p99 TTFT 90 ms (SLO 200) -> NO (quality low, speed ok)
+  BF16, too slow       recovery 100.0%, p99 TTFT 420 ms (SLO 200) -> NO (quality ok, speed slow)
+
+===== lab14_1_tiled_attention.py
+Part 1. Same result
+  max |standard - tiled| = 9.05e-08
+
+Part 2. Memory traffic per head (FP16, 2 bytes), rough model
+  N=  1024: standard        8.9 MB   tiled     0.5 MB   (    17x less)
+  N=  8192: standard      541.1 MB   tiled     4.2 MB   (   129x less)
+  N= 32768: standard     8606.7 MB   tiled    16.8 MB   (   513x less)
+  N=131072: standard   137506.1 MB   tiled    67.1 MB   (  2049x less)
+  The N x N matrix grows with N^2; tiling keeps traffic linear in N.
+
+Part 3. Tile size only changes how much fits in fast on-chip SRAM
+  tile  32: ~    12 KB per block, result error 2.0e-07
+  tile 128: ~    96 KB per block, result error 9.1e-08
+  tile 512: ~  1152 KB per block, result error 9.2e-08
+  An H100 SM has 228 KB of shared memory, which caps the tile size.
+
+===== lab15_1_speculative_decoding.py
+Part 1. The output distribution is preserved
+  good draft: acceptance 91%, max |freq - p| = 0.002
+    theory: acceptance = sum(min(p, q)) = 91%
+  bad draft: acceptance 16%, max |freq - p| = 0.002
+    theory: acceptance = sum(min(p, q)) = 16%
+
+Part 2. Expected tokens per target pass with k draft tokens, acceptance a
+  E = (1 - a^(k+1)) / (1 - a)   (includes the bonus token from the target)
+      a     k=1     k=2     k=4     k=8
+    0.5    1.50    1.75    1.94    2.00
+    0.7    1.70    2.19    2.77    3.20
+    0.8    1.80    2.44    3.36    4.33
+    0.9    1.90    2.71    4.10    6.13
+
+Part 3. Speedup once the draft's own cost is counted
+  a=0.6 k= 2: 1.96 tokens per pass, speedup 1.78x
+  a=0.6 k= 4: 2.31 tokens per pass, speedup 1.92x
+  a=0.8 k= 2: 2.44 tokens per pass, speedup 2.22x
+  a=0.8 k= 4: 3.36 tokens per pass, speedup 2.80x
+  a=0.8 k= 8: 4.33 tokens per pass, speedup 3.09x
+  Gains are largest at low batch sizes, where decode is memory bound (Chapter 4).
+
+===== lab16_1_tensor_parallel_moe.py
+Part 1. Megatron-style tensor parallel MLP
+  TP=2: each GPU holds 16,384 of 32,768 weights, max error 1.8e-15
+  TP=4: each GPU holds 8,192 of 32,768 weights, max error 1.3e-15
+
+Part 2. All-reduce cost per decode step, Llama-3.3-70B-like (80 layers, hidden 8192)
+  NVLink (~450 GB/s per direction)   TP=2 batch  1:   0.01 ms per step
+  NVLink (~450 GB/s per direction)   TP=2 batch 64:   0.37 ms per step
+  NVLink (~450 GB/s per direction)   TP=4 batch  1:   0.01 ms per step
+  NVLink (~450 GB/s per direction)   TP=4 batch 64:   0.56 ms per step
+  NVLink (~450 GB/s per direction)   TP=8 batch  1:   0.01 ms per step
+  NVLink (~450 GB/s per direction)   TP=8 batch 64:   0.65 ms per step
+  PCIe 4.0 x16 (~25 GB/s)            TP=2 batch  1:   0.10 ms per step
+  PCIe 4.0 x16 (~25 GB/s)            TP=2 batch 64:   6.71 ms per step
+  PCIe 4.0 x16 (~25 GB/s)            TP=4 batch  1:   0.16 ms per step
+  PCIe 4.0 x16 (~25 GB/s)            TP=4 batch 64:  10.07 ms per step
+  PCIe 4.0 x16 (~25 GB/s)            TP=8 batch  1:   0.18 ms per step
+  PCIe 4.0 x16 (~25 GB/s)            TP=8 batch 64:  11.74 ms per step
+  (Bandwidth only; real all-reduces add a few microseconds of latency each.)
+
+Part 3. MoE: a router sends each token to its top-k experts
+  tokens per expert: min 91, max 502, ideal 256
+  busiest expert does 2.0x its share; with one expert per GPU
+  (expert parallelism), everyone waits for that GPU.
+
+  Memory vs compute: Scout stores 109B parameters but uses ~17B per token,
+  so it needs 6.4x the memory of a dense model with the same per-token FLOPs.
+
+===== lab17_1_disaggregation.py
+Part 1. ITL seen by a running user (prompt 4000 tokens, decode step 20 ms)
+  co-located, new prompt in   5% of steps: mean ITL    33 ms, p50   20 ms, p99  220 ms
+  co-located, new prompt in  20% of steps: mean ITL    65 ms, p50   20 ms, p99  220 ms
+  co-located, new prompt in  50% of steps: mean ITL   126 ms, p50  220 ms, p99  220 ms
+  disaggregated (decode pool only):       mean ITL    20 ms, p50   20 ms, p99   20 ms
+
+Part 2. The price: moving the KV cache
+  KV per token 128 KiB -> 524 MB for a 4000-token prompt
+  NVLink ~450 GB/s               transfer    1.2 ms -> TTFT  201.2 ms
+  400 Gb/s InfiniBand ~50 GB/s   transfer   10.5 ms -> TTFT  210.5 ms
+  100 Gb/s Ethernet ~12 GB/s     transfer   43.7 ms -> TTFT  243.7 ms
+
+Part 3. Sizing the two pools
+  10 req/s: prefill needs 2.0 GPUs, decode needs 0.9 GPUs
+  The best ratio follows the prompt/output length mix; that is why the pools scale separately.
+
+===== lab18_1_benchmark_slo.py
+
+synchronous: 40 requests,  1.15 req/s,     73 output tok/s
+  metric             mean      p50      p95      p99
+  TTFT (ms)         20.48    20.48    20.48    20.48
+  ITL (ms)          13.50    13.50    13.63    13.65
+  E2E (s)            0.87     0.87     0.88     0.88
+
+concurrent x8: 400 requests,  4.78 req/s,    306 output tok/s
+  metric             mean      p50      p95      p99
+  TTFT (ms)         92.16    92.16   163.84   163.84
+  ITL (ms)          25.09    25.09    26.26    26.47
+  E2E (s)            1.67     1.67     1.70     1.70
+
+constant 6 req/s: 400 requests,  4.73 req/s,    303 output tok/s
+  metric             mean      p50      p95      p99
+  TTFT (ms)       8298.49  8231.35 16060.03 16725.03
+  ITL (ms)          26.18    26.28    26.57    26.65
+  E2E (s)            9.95     9.90    17.70    18.20
+
+poisson 6 req/s: 400 requests,  4.70 req/s,    301 output tok/s
+  metric             mean      p50      p95      p99
+  TTFT (ms)       4795.79  4597.59  9751.65 10048.09
+  ITL (ms)          26.03    26.20    26.55    26.69
+  E2E (s)            6.44     6.25    11.41    11.69
+
+Sweep (poisson) against two SLOs from the course, judged at p99:
+   rate  p99 TTFT  p99 ITL  p99 E2E  chatbot  RAG
+      1        52     18.2     1.18    PASS  PASS
+      2        55     22.2     1.43    PASS  PASS
+      4       975     26.5     2.58    fail  fail
+      6     10038     26.6    11.68    fail  fail
+      8     27186     26.7    28.79    fail  fail
+     10     37885     26.7    39.41    fail  fail
+Averages hide the tail: always compare mean with p95/p99.
+
+===== lab18_2_capacity_plan.py
+Part 1. Best concurrency that still meets each SLO
+  chatbot              SLO TTFT<500 ms ITL<25 ms -> concurrency  32, 1,900 tok/s per replica
+                       5.3 replicas at peak -> 7 with headroom, $0.37 per 1M output tokens when busy
+  RAG (long prompts)   SLO TTFT<1500 ms ITL<50 ms -> concurrency  64, 2,500 tok/s per replica
+                       4.0 replicas at peak -> 6 with headroom, $0.28 per 1M output tokens when busy
+  batch/offline        SLO TTFT<60000 ms ITL<200 ms -> concurrency 128, 2,700 tok/s per replica
+                       3.7 replicas at peak -> 5 with headroom, $0.26 per 1M output tokens when busy
+
+Part 2. Daily cost: fixed fleet vs autoscaling to a daily traffic curve
+  fixed fleet of 11 replicas: $660/day
+  autoscaled (min 1):        $408/day  (38% less)
+  Cold starts (model load time) decide how fast you can scale up; measure them.
+
